@@ -38,14 +38,21 @@ var blockTags = map[string]bool{
 var totalPromptTokens atomic.Int64
 var totalCompletionTokens atomic.Int64
 
-const systemPrompt = `你是技术文档翻译器。将用户提供的 HTML 片段从英文翻译为中文。
+var systemPrompt = `你是技术文档翻译器。将用户提供的 HTML 片段从英文翻译为中文，或参见最下方用户提供的翻译需求。
 规则：
 - 保留所有 HTML 标签不变（如 <em>, <strong>, <a href="...">, <code> 等）
 - 只翻译标签之间的文本内容
-- 保留专有名词（如 RabbitMQ, AMQP, Erlang, Go 等）不翻译
+- 保留专有名词不翻译
 - 保留代码片段、命令、变量名不翻译
 - 只输出翻译后的 HTML 片段，不要解释、不要添加额外内容
-- 如果输入只含代码或专有名词，原样返回`
+- 如果输入只含代码或专有名词，原样返回
+- 对于一些常用词汇，如 Queue Exchange Topic Broker 等概念，谨慎翻译
+- 由于语言的固有特性，如果直译较难理解，或会造成长难句，请尝试意译
+- 特殊语境下，可以保持原文
+- 关键名词、概念可适当用括号注明原文
+
+用户提供的翻译需求：
+`
 
 // translateBlock 表示一个待翻译的块级元素
 type translateBlock struct {
