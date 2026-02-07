@@ -6,11 +6,15 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 	"golang.org/x/net/html"
 )
+
+const translateWorkers = 50
 
 // 跳过整个子树不翻译的标签
 var skipTags = map[string]bool{
@@ -31,6 +35,9 @@ var blockTags = map[string]bool{
 	"summary": true, "caption": true, "label": true,
 }
 
+var totalPromptTokens atomic.Int64
+var totalCompletionTokens atomic.Int64
+
 const systemPrompt = `你是技术文档翻译器。将用户提供的 HTML 片段从英文翻译为中文。
 规则：
 - 保留所有 HTML 标签不变（如 <em>, <strong>, <a href="...">, <code> 等）
@@ -39,6 +46,19 @@ const systemPrompt = `你是技术文档翻译器。将用户提供的 HTML 片�
 - 保留代码片段、命令、变量名不翻译
 - 只输出翻译后的 HTML 片段，不要解释、不要添加额外内容
 - 如果输入只含代码或专有名词，原样返回`
+
+// translateBlock 表示一个待翻译的块级元素
+type translateBlock struct {
+	node  *html.Node
+	inner string
+}
+
+// fileBlocks 表示一个文件及其中需要翻译的块
+type fileBlocks struct {
+	filePath string
+	doc      *html.Node
+	blocks   []translateBlock
+}
 
 // TranslateAll 翻译所有 HTML 文件
 func TranslateAll(files []string) error {
@@ -58,77 +78,102 @@ func TranslateAll(files []string) error {
 	}
 	client := openai.NewClient(opts...)
 
-	for i, f := range files {
-		fmt.Printf("[translate] (%d/%d) %s\n", i+1, len(files), f)
-		if err := translateFile(client, model, f); err != nil {
-			fmt.Printf("[translate] error %s: %v\n", f, err)
+	// 1. 解析所有文件，收集所有块
+	var allFiles []fileBlocks
+	var allBlocks []*translateBlock // 指向所有块的指针，用于全局并发
+
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			fmt.Printf("[translate] read error %s: %v\n", f, err)
+			continue
+		}
+		doc, err := html.Parse(strings.NewReader(string(data)))
+		if err != nil {
+			fmt.Printf("[translate] parse error %s: %v\n", f, err)
+			continue
+		}
+		var blocks []translateBlock
+		collectBlocks(doc, &blocks)
+
+		fb := fileBlocks{filePath: f, doc: doc, blocks: blocks}
+		allFiles = append(allFiles, fb)
+
+		for i := range fb.blocks {
+			allBlocks = append(allBlocks, &allFiles[len(allFiles)-1].blocks[i])
 		}
 	}
+
+	fmt.Printf("[translate] 共 %d 个文件，%d 个文本块，%d 个 worker\n", len(allFiles), len(allBlocks), translateWorkers)
+
+	// 2. 全局并发翻译所有块
+	tasks := make(chan int, len(allBlocks))
+	for i := range allBlocks {
+		tasks <- i
+	}
+	close(tasks)
+
+	var wg sync.WaitGroup
+	for range translateWorkers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range tasks {
+				translated, err := callLLM(client, model, allBlocks[i].inner)
+				if err != nil {
+					fmt.Printf("[translate] LLM error, skipping block: %v\n", err)
+					continue
+				}
+				allBlocks[i].inner = translated
+			}
+		}()
+	}
+	wg.Wait()
+
+	// 3. 写回所有文件
+	for _, fb := range allFiles {
+		for _, b := range fb.blocks {
+			if err := replaceChildren(b.node, b.inner); err != nil {
+				fmt.Printf("[translate] parse error, keeping original: %v\n", err)
+			}
+		}
+		f, err := os.Create(fb.filePath)
+		if err != nil {
+			fmt.Printf("[translate] write error %s: %v\n", fb.filePath, err)
+			continue
+		}
+		html.Render(f, fb.doc)
+		f.Close()
+	}
+
+	prompt := totalPromptTokens.Load()
+	completion := totalCompletionTokens.Load()
+	// DeepSeek 参考价格：输入 2元/百万tokens，输出 3元/百万tokens
+	cost := float64(prompt)*2.0/1_000_000 + float64(completion)*3.0/1_000_000
+	fmt.Printf("[translate] 总计消耗 %d tokens（输入 %d + 输出 %d），参考价格 ¥%.2f\n", prompt+completion, prompt, completion, cost)
 	return nil
 }
 
-func translateFile(client openai.Client, model string, filePath string) error {
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return err
-	}
-
-	doc, err := html.Parse(strings.NewReader(string(data)))
-	if err != nil {
-		return err
-	}
-
-	// 递归查找块级元素并翻译其 innerHTML
-	if err := translateNode(client, model, doc); err != nil {
-		return err
-	}
-
-	// 写回文件
-	f, err := os.Create(filePath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return html.Render(f, doc)
-}
-
-// translateNode 递归遍历 DOM，找到块级元素就翻译其 innerHTML
-func translateNode(client openai.Client, model string, n *html.Node) error {
+// collectBlocks 递归收集所有需要翻译的块级元素
+func collectBlocks(n *html.Node, blocks *[]translateBlock) {
 	if n.Type == html.ElementNode && skipTags[n.Data] {
-		return nil
+		return
 	}
 
 	if n.Type == html.ElementNode && blockTags[n.Data] {
-		// 提取 innerHTML
 		inner := innerHTML(n)
-		if !needsTranslation(inner) {
-			return nil
+		if needsTranslation(inner) {
+			*blocks = append(*blocks, translateBlock{node: n, inner: inner})
 		}
-
-		// 调 LLM 翻译
-		translated, err := callLLM(client, model, inner)
-		if err != nil {
-			fmt.Printf("[translate] LLM error, skipping block: %v\n", err)
-			return nil // 跳过这个块，继续翻译其他的
-		}
-
-		// 用翻译后的 HTML 替换子节点
-		if err := replaceChildren(n, translated); err != nil {
-			fmt.Printf("[translate] parse error, keeping original: %v\n", err)
-		}
-		return nil // 不再递归进入子节点
+		return
 	}
 
-	// 非块级元素，继续递归
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
-		if err := translateNode(client, model, c); err != nil {
-			return err
-		}
+		collectBlocks(c, blocks)
 	}
-	return nil
 }
 
-// innerHTML 获取节点的 innerHTML（所有子节点序列化为 HTML 字符串）
+// innerHTML 获取节点的 innerHTML
 func innerHTML(n *html.Node) string {
 	var buf bytes.Buffer
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
@@ -139,18 +184,15 @@ func innerHTML(n *html.Node) string {
 
 // replaceChildren 用新的 HTML 片段替换节点的所有子节点
 func replaceChildren(n *html.Node, newHTML string) error {
-	// 解析新 HTML 片段
 	nodes, err := html.ParseFragment(strings.NewReader(newHTML), n)
 	if err != nil {
 		return err
 	}
 
-	// 删除旧子节点
 	for n.FirstChild != nil {
 		n.RemoveChild(n.FirstChild)
 	}
 
-	// 添加新子节点
 	for _, child := range nodes {
 		n.AppendChild(child)
 	}
@@ -159,9 +201,7 @@ func replaceChildren(n *html.Node, newHTML string) error {
 
 // needsTranslation 判断 HTML 片段是否包含需要翻译的英文文本
 func needsTranslation(s string) bool {
-	// 去掉所有 HTML 标签后检查是否有英文字母
 	inTag := false
-	hasAlpha := false
 	for _, r := range s {
 		if r == '<' {
 			inTag = true
@@ -172,11 +212,10 @@ func needsTranslation(s string) bool {
 			continue
 		}
 		if !inTag && ((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
-			hasAlpha = true
-			break
+			return true
 		}
 	}
-	return hasAlpha
+	return false
 }
 
 func callLLM(client openai.Client, model string, text string) (string, error) {
@@ -196,6 +235,9 @@ func callLLM(client openai.Client, model string, text string) (string, error) {
 	if len(resp.Choices) == 0 {
 		return "", fmt.Errorf("LLM returned no choices")
 	}
+
+	totalPromptTokens.Add(resp.Usage.PromptTokens)
+	totalCompletionTokens.Add(resp.Usage.CompletionTokens)
 
 	return resp.Choices[0].Message.Content, nil
 }
